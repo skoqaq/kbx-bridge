@@ -1,0 +1,12 @@
+# Secrets and local state
+*.env
+!config.example.env
+*.age
+*.sha256
+keybox.xml
+keybox.xml.bak
+keybox-identity.txt
+*.log
+__pycache__/
+node_modules/
+.wrangler/

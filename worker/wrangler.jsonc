@@ -1,0 +1,11 @@
+{
+  "name": "sync-keybox",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "r2_buckets": [
+    {
+      "binding": "KEYBOX_BUCKET",
+      "bucket_name": "sync-keybox"
+    }
+  ]
+}
