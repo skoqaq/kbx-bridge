@@ -35,6 +35,7 @@ done
 : "${EXTRA_BIN_DIR:=$STATE_DIR/bin}"
 : "${WORKER_KEY:=keybox.xml.age}"
 : "${PRODUCER_MODEL:=}"
+: "${PROVISION_MIN_REMAIN_DAYS:=4}"
 : "${LOCAL_SYNC_AFTER_PUSH:=1}"
 : "${SYNC_SECURITY_PATCH:=1}"
 : "${PATCH_SYSTEM_MODE:=prop}"
@@ -64,13 +65,72 @@ fi
 mkdir -p "$STATE_DIR"
 chmod 700 "$STATE_DIR"
 
+cert_remaining_days() {
+  file="$1"
+  [ -s "$file" ] || return 1
+  if command -v openssl >/dev/null 2>&1; then
+    not_after="$(awk '/-----BEGIN CERTIFICATE-----/{f=1} f{gsub(/\r/,""); sub(/^[ \t]+/,""); print} /-----END CERTIFICATE-----/{if(f) exit}' "$file" \
+      | openssl x509 -noout -enddate 2>/dev/null | sed 's/^notAfter=//')"
+    if [ -n "$not_after" ]; then
+      end_ts="$(date -u -d "$not_after" +%s 2>/dev/null || true)"
+      if [ -n "$end_ts" ]; then
+        now_ts="$(date -u +%s)"
+        echo $(( (end_ts - now_ts) / 86400 ))
+        return 0
+      fi
+    fi
+  fi
+  # Zero-dependency fallback for Android (no openssl): parse 2nd ASN.1 UTCTime/GeneralizedTime
+  b64_cmd="base64 -d"
+  if ! printf 'dGVzdA==' | base64 -d >/dev/null 2>&1; then
+    b64_cmd="busybox base64 -d"
+  fi
+  raw_time="$(awk '/-----BEGIN CERTIFICATE-----/{f=1; next} /-----END CERTIFICATE-----/{if(f) exit} f{gsub(/[ \t\r]/,""); print}' "$file" \
+    | $b64_cmd 2>/dev/null | tr -cd '0-9A-Z' | grep -oE '[0-9]{12}Z|[0-9]{14}Z' | sed -n '2p' || true)"
+  # Better binary-safe extraction using strings if available
+  if command -v strings >/dev/null 2>&1 || [ -x /data/adb/ksu/bin/busybox ]; then
+    str_cmd="strings"
+    command -v strings >/dev/null 2>&1 || str_cmd="/data/adb/ksu/bin/busybox strings"
+    cand="$(awk '/-----BEGIN CERTIFICATE-----/{f=1; next} /-----END CERTIFICATE-----/{if(f) exit} f{gsub(/[ \t\r]/,""); print}' "$file" \
+      | $b64_cmd 2>/dev/null | $str_cmd 2>/dev/null | grep -oE '[0-9]{12}Z|[0-9]{14}Z' | sed -n '2p' || true)"
+    [ -n "$cand" ] && raw_time="$cand"
+  fi
+  [ -n "$raw_time" ] || return 1
+  if [ "${#raw_time}" -eq 13 ]; then
+    yy="$(printf '%s' "$raw_time" | cut -c1-2)"
+    if [ "$yy" -ge 50 ]; then raw_time="19${raw_time}"; else raw_time="20${raw_time}"; fi
+  fi
+  date_cmd="date"
+  if [ -x /data/adb/ksu/bin/busybox ]; then
+    date_cmd="/data/adb/ksu/bin/busybox date"
+  elif command -v busybox >/dev/null 2>&1; then
+    date_cmd="busybox date"
+  fi
+  end_ts="$($date_cmd -u -D '%Y%m%d%H%M%SZ' -d "$raw_time" +%s 2>/dev/null || true)"
+  [ -n "$end_ts" ] || end_ts="$(date -u -d "$(printf '%s' "$raw_time" | sed 's/^\(....\)\(..\)\(..\)\(..\)\(..\)\(..\)Z$/\1-\2-\3 \4:\5:\6/')" +%s 2>/dev/null || true)"
+  [ -n "$end_ts" ] || return 1
+  now_ts="$(date -u +%s)"
+  echo $(( (end_ts - now_ts) / 86400 ))
+  return 0
+}
+
 if [ "$PROVISION" -eq 1 ]; then
-  [ -x "$DUCKD_BIN" ] || die "duckd not executable: $DUCKD_BIN"
-  log "Requesting device-backed RKP keybox via duckd..."
-  if [ "$DRY_RUN" -eq 1 ]; then
-    log "DRY-RUN: would run $DUCKD_BIN rkp-device provision --acknowledge-limitations --output $KEYBOX_PATH"
-  else
-    PROV_OUT="$("$DUCKD_BIN" rkp-device provision --acknowledge-limitations --output "$KEYBOX_PATH" 2>&1)" || die "duckd rkp-device provision failed: $PROV_OUT"
+  SKIP_PROVISION=0
+  if [ "$FORCE" -eq 0 ] && [ "$PROVISION_MIN_REMAIN_DAYS" -gt 0 ] 2>/dev/null && [ -s "$KEYBOX_PATH" ]; then
+    REM_DAYS="$(cert_remaining_days "$KEYBOX_PATH" || true)"
+    if [ -n "$REM_DAYS" ] && [ "$REM_DAYS" -ge "$PROVISION_MIN_REMAIN_DAYS" ] 2>/dev/null; then
+      log "Keybox still valid for ${REM_DAYS}d (>= ${PROVISION_MIN_REMAIN_DAYS}d), skipping duckd provision."
+      SKIP_PROVISION=1
+    fi
+  fi
+  if [ "$SKIP_PROVISION" -eq 0 ]; then
+    [ -x "$DUCKD_BIN" ] || die "duckd not executable: $DUCKD_BIN"
+    log "Requesting device-backed RKP keybox via duckd..."
+    if [ "$DRY_RUN" -eq 1 ]; then
+      log "DRY-RUN: would run $DUCKD_BIN rkp-device provision --acknowledge-limitations --output $KEYBOX_PATH"
+    else
+      PROV_OUT="$("$DUCKD_BIN" rkp-device provision --acknowledge-limitations --output "$KEYBOX_PATH" 2>&1)" || die "duckd rkp-device provision failed: $PROV_OUT"
+    fi
   fi
 fi
 
