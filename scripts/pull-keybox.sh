@@ -30,6 +30,9 @@ done
 : "${STATE_DIR:=/data/adb/sync-keybox}"
 : "${EXTRA_BIN_DIR:=$STATE_DIR/bin}"
 : "${WORKER_KEY:=keybox.xml.age}"
+: "${SYNC_SECURITY_PATCH:=1}"
+: "${PATCH_SYSTEM_MODE:=prop}"
+: "${TRICKYSTORE_ZIP:=}"
 
 [ -d "$EXTRA_BIN_DIR" ] && PATH="$EXTRA_BIN_DIR:$PATH"
 export PATH
@@ -84,6 +87,18 @@ esac
 ACTUAL_SHA="$(sha256sum "$TMP_ENC" | awk '{print tolower($1)}')"
 [ -n "$EXPECTED_SHA" ] || die "missing expected SHA-256 digest from remote"
 [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] || die "SHA-256 mismatch (expected $EXPECTED_SHA, got $ACTUAL_SHA)"
+
+if [ "$SYNC_SECURITY_PATCH" -eq 1 ] && [ -f "$STATE_DIR/ensure-trickystore.sh" ]; then
+  ZIP_ARGS=""
+  [ -n "$TRICKYSTORE_ZIP" ] && ZIP_ARGS="--install-zip $TRICKYSTORE_ZIP"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    # shellcheck disable=SC2086
+    sh "$STATE_DIR/ensure-trickystore.sh" --system-mode "$PATCH_SYSTEM_MODE" $ZIP_ARGS --dry-run
+  else
+    # shellcheck disable=SC2086
+    sh "$STATE_DIR/ensure-trickystore.sh" --system-mode "$PATCH_SYSTEM_MODE" $ZIP_ARGS
+  fi
+fi
 
 LAST_CIPHER_FILE="$STATE_DIR/last_pulled.sha256"
 if [ "$FORCE" -eq 0 ] && [ -f "$LAST_CIPHER_FILE" ] && [ "$(cat "$LAST_CIPHER_FILE")" = "$ACTUAL_SHA" ] && [ -s "$KEYBOX_PATH" ]; then

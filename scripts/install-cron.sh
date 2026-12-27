@@ -8,7 +8,7 @@ STATE_DIR="/data/adb/sync-keybox"
 CONFIG="/data/adb/sync-keybox/sync-keybox.env"
 
 usage() {
-  echo "Usage: $0 --role <push|pull> [--schedule \"0 */12 * * *\"] [--config <file>]" >&2
+  echo "Usage: $0 --role <push|pull|both> [--schedule \"0 */12 * * *\"] [--config <file>]" >&2
   exit 1
 }
 
@@ -22,25 +22,34 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-case "$ROLE" in
-  push) SCRIPT="$STATE_DIR/push-keybox.sh" ;;
-  pull) SCRIPT="$STATE_DIR/pull-keybox.sh" ;;
-  *) usage ;;
-esac
+install_one() {
+  r="$1"
+  sched="$2"
+  script="$STATE_DIR/${r}-keybox.sh"
+  log_file="$STATE_DIR/sync-${r}.log"
+  line="$sched /bin/sh $script --config $CONFIG >> $log_file 2>&1 # sync-keybox-${r}"
+  touch "$CRON_FILE"
+  grep -v "# sync-keybox-${r}$" "$CRON_FILE" > "${CRON_FILE}.tmp" || true
+  printf '%s\n' "$line" >> "${CRON_FILE}.tmp"
+  mv -f "${CRON_FILE}.tmp" "$CRON_FILE"
+  chmod 600 "$CRON_FILE"
+  echo "  $line"
+}
 
 CRON_DIR="$STATE_DIR/cron"
 CRON_FILE="$CRON_DIR/root"
-LOG_FILE="$STATE_DIR/sync-${ROLE}.log"
 mkdir -p "$CRON_DIR"
 
-LINE="$SCHEDULE /bin/sh $SCRIPT --config $CONFIG >> $LOG_FILE 2>&1 # sync-keybox-${ROLE}"
-touch "$CRON_FILE"
-grep -v "# sync-keybox-${ROLE}$" "$CRON_FILE" > "${CRON_FILE}.tmp" || true
-printf '%s\n' "$LINE" >> "${CRON_FILE}.tmp"
-mv -f "${CRON_FILE}.tmp" "$CRON_FILE"
-chmod 600 "$CRON_FILE"
-
 echo "Installed cron entry in $CRON_FILE:"
-echo "  $LINE"
+case "$ROLE" in
+  push) install_one "push" "$SCHEDULE" ;;
+  pull) install_one "pull" "$SCHEDULE" ;;
+  both)
+    install_one "push" "$SCHEDULE"
+    install_one "pull" "$SCHEDULE"
+    ;;
+  *) usage ;;
+esac
+
 echo "Start busybox crond in your boot script (service.d):"
 echo "  /data/adb/ksu/bin/busybox crond -c $CRON_DIR"

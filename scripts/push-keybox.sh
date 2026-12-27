@@ -33,6 +33,11 @@ done
 : "${DUCKD_BIN:=/data/adb/modules/duck-toolbox/bin/duckd}"
 : "${EXTRA_BIN_DIR:=$STATE_DIR/bin}"
 : "${WORKER_KEY:=keybox.xml.age}"
+: "${PRODUCER_MODEL:=}"
+: "${LOCAL_SYNC_AFTER_PUSH:=1}"
+: "${SYNC_SECURITY_PATCH:=1}"
+: "${PATCH_SYSTEM_MODE:=prop}"
+: "${TRICKYSTORE_ZIP:=}"
 
 [ -d "$EXTRA_BIN_DIR" ] && PATH="$EXTRA_BIN_DIR:$PATH"
 export PATH
@@ -43,6 +48,13 @@ die() { log "ERROR: $*" >&2; exit 1; }
 command -v sha256sum >/dev/null 2>&1 || die "sha256sum not found"
 command -v age >/dev/null 2>&1 || die "age binary not found (place arm64 binary in $EXTRA_BIN_DIR)"
 [ -n "${AGE_RECIPIENT:-}" ] || die "AGE_RECIPIENT is not set"
+
+if [ -n "$PRODUCER_MODEL" ] && command -v getprop >/dev/null 2>&1; then
+  ACTUAL_MODEL="$(getprop ro.product.model | tr -d '\r')"
+  if [ "$ACTUAL_MODEL" != "$PRODUCER_MODEL" ]; then
+    die "Producer guard blocked push: device model '$ACTUAL_MODEL' != PRODUCER_MODEL '$PRODUCER_MODEL'"
+  fi
+fi
 
 mkdir -p "$STATE_DIR"
 chmod 700 "$STATE_DIR"
@@ -115,3 +127,14 @@ esac
 
 printf '%s\n' "$PLAIN_SHA" > "$LAST_SHA_FILE"
 chmod 600 "$LAST_SHA_FILE"
+
+if [ "$LOCAL_SYNC_AFTER_PUSH" -eq 1 ]; then
+  printf '%s\n' "$ENC_SHA" > "$STATE_DIR/last_pulled.sha256"
+  chmod 600 "$STATE_DIR/last_pulled.sha256"
+  if [ "$SYNC_SECURITY_PATCH" -eq 1 ] && [ -f "$STATE_DIR/ensure-trickystore.sh" ]; then
+    ZIP_ARGS=""
+    [ -n "$TRICKYSTORE_ZIP" ] && ZIP_ARGS="--install-zip $TRICKYSTORE_ZIP"
+    # shellcheck disable=SC2086
+    sh "$STATE_DIR/ensure-trickystore.sh" --system-mode "$PATCH_SYSTEM_MODE" $ZIP_ARGS || log "WARN: ensure-trickystore.sh failed"
+  fi
+fi

@@ -52,21 +52,33 @@ npx wrangler deploy
 
 Copy `config.example.env` to `/data/adb/sync-keybox/sync-keybox.env` (`chmod 600`) on each device and fill in the values.
 
-- **On the producer** (run manually or via cron):
+- **On the producer (`Xiaomi-Pad-7-Pro` / `24091RPADC`, also acts as consumer)**:
 
   ```sh
   sh /data/adb/sync-keybox/push-keybox.sh --config /data/adb/sync-keybox/sync-keybox.env
   # Optional: generate a fresh keybox with duckd before pushing
   sh /data/adb/sync-keybox/push-keybox.sh --config /data/adb/sync-keybox/sync-keybox.env --provision
+  # Install both push and pull schedules
+  sh /data/adb/sync-keybox/install-cron.sh --role both --schedule "0 */12 * * *"
   ```
 
-- **On each consumer**:
+- **On each consumer (`Xiaomi-17`, `Redmi-K70E`)**:
 
   ```sh
   sh /data/adb/sync-keybox/pull-keybox.sh --config /data/adb/sync-keybox/sync-keybox.env
   # Install periodic sync (default: every 12 hours)
   sh /data/adb/sync-keybox/install-cron.sh --role pull --schedule "0 */12 * * *"
   ```
+
+### 4. TrickyStore setup and monthly security patch sync
+
+`scripts/ensure-trickystore.sh` runs automatically during `pull-keybox.sh` (and after `push-keybox.sh` when `LOCAL_SYNC_AFTER_PUSH=1`). It ensures `/data/adb/tricky_store/` exists, optionally installs a local TrickyStore module zip (`--install-zip` / `TRICKYSTORE_ZIP`), and updates `security_patch.txt` atomically to the 1st of the current month (`YYYY-MM-01`):
+
+```ini
+system=prop
+boot=2026-12-01
+vendor=2026-12-01
+```
 
 ## Security notes
 
