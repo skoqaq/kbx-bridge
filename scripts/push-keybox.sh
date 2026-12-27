@@ -68,9 +68,9 @@ if [ "$PROVISION" -eq 1 ]; then
   [ -x "$DUCKD_BIN" ] || die "duckd not executable: $DUCKD_BIN"
   log "Requesting device-backed RKP keybox via duckd..."
   if [ "$DRY_RUN" -eq 1 ]; then
-    log "DRY-RUN: would run $DUCKD_BIN rkp-device provision"
+    log "DRY-RUN: would run $DUCKD_BIN rkp-device provision --acknowledge-limitations --output $KEYBOX_PATH"
   else
-    "$DUCKD_BIN" rkp-device provision >/dev/null || die "duckd rkp-device provision failed"
+    PROV_OUT="$("$DUCKD_BIN" rkp-device provision --acknowledge-limitations --output "$KEYBOX_PATH" 2>&1)" || die "duckd rkp-device provision failed: $PROV_OUT"
   fi
 fi
 
