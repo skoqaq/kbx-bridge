@@ -26,6 +26,7 @@ done
 . "$CONFIG"
 
 : "${TRANSPORT:=worker}"
+: "${BACKUP_TRANSPORT:=}"
 : "${KEYBOX_PATH:=/data/adb/tricky_store/keybox.xml}"
 : "${STATE_DIR:=/data/adb/sync-keybox}"
 : "${EXTRA_BIN_DIR:=$STATE_DIR/bin}"
@@ -36,6 +37,10 @@ done
 
 [ -d "$EXTRA_BIN_DIR" ] && PATH="$EXTRA_BIN_DIR:$PATH"
 export PATH
+if [ -z "${SSL_CERT_FILE:-}" ] && [ -f "$STATE_DIR/cacert.pem" ]; then
+  SSL_CERT_FILE="$STATE_DIR/cacert.pem"
+  export SSL_CERT_FILE
+fi
 
 log() { echo "[pull-keybox] $(date '+%Y-%m-%d %H:%M:%S') $*"; }
 die() { log "ERROR: $*" >&2; exit 1; }
@@ -55,38 +60,79 @@ cleanup() { rm -f "$TMP_ENC" "$TMP_SUM" "$TMP_HDR" "$TMP_DEC"; }
 trap cleanup EXIT INT TERM
 
 EXPECTED_SHA=""
-case "$TRANSPORT" in
-  worker)
-    command -v curl >/dev/null 2>&1 || die "curl not found (install static curl arm64 or switch TRANSPORT=rclone)"
-    [ -n "${WORKER_URL:-}" ] || die "WORKER_URL is not set"
-    [ -n "${PULL_TOKEN:-}" ] || die "PULL_TOKEN is not set"
-    TARGET="${WORKER_URL%/}/${WORKER_KEY}"
-    curl -fsS -D "$TMP_HDR" \
-      -H "Authorization: Bearer ${PULL_TOKEN}" \
-      -o "$TMP_ENC" \
-      "$TARGET" || die "Worker GET failed"
-    EXPECTED_SHA="$(awk 'tolower($1)=="x-content-sha256:" {gsub(/\r/,"",$2); print tolower($2)}' "$TMP_HDR" | tail -n 1)"
-    ;;
-  rclone)
-    command -v rclone >/dev/null 2>&1 || die "rclone not found"
-    [ -n "${RCLONE_REMOTE:-}" ] || die "RCLONE_REMOTE is not set"
-    RC_ARGS=""
-    [ -n "${RCLONE_CONFIG:-}" ] && [ -f "$RCLONE_CONFIG" ] && RC_ARGS="--config $RCLONE_CONFIG"
-    # shellcheck disable=SC2086
-    rclone copyto $RC_ARGS "$RCLONE_REMOTE" "$TMP_ENC" || die "rclone download ciphertext failed"
-    # shellcheck disable=SC2086
-    rclone copyto $RC_ARGS "${RCLONE_REMOTE}.sha256" "$TMP_SUM" || die "rclone download sha256 failed"
-    EXPECTED_SHA="$(awk '{print tolower($1)}' "$TMP_SUM" | head -n 1)"
-    ;;
-  *)
-    die "Unsupported TRANSPORT: $TRANSPORT (expected worker or rclone)"
-    ;;
-esac
+ACTUAL_SHA=""
+download_and_verify() {
+  mode="$1"
+  rm -f "$TMP_ENC" "$TMP_SUM" "$TMP_HDR"
+  EXPECTED_SHA=""
+  ACTUAL_SHA=""
+  case "$mode" in
+    worker)
+      command -v curl >/dev/null 2>&1 || { log "WARN: curl not found (install static curl arm64 or switch TRANSPORT=rclone)"; return 1; }
+      [ -n "${WORKER_URL:-}" ] || { log "WARN: WORKER_URL is not set"; return 1; }
+      [ -n "${PULL_TOKEN:-}" ] || { log "WARN: PULL_TOKEN is not set"; return 1; }
+      TARGET="${WORKER_URL%/}/${WORKER_KEY}"
+      curl -fsS -D "$TMP_HDR" \
+        -H "Authorization: Bearer ${PULL_TOKEN}" \
+        -o "$TMP_ENC" \
+        "$TARGET" || { log "WARN: Worker GET failed"; return 1; }
+      EXPECTED_SHA="$(awk 'tolower($1)=="x-content-sha256:" {gsub(/\r/,"",$2); print tolower($2)}' "$TMP_HDR" | tail -n 1)"
+      ;;
+    rclone)
+      command -v rclone >/dev/null 2>&1 || { log "WARN: rclone not found"; return 1; }
+      [ -n "${RCLONE_REMOTE:-}" ] || { log "WARN: RCLONE_REMOTE is not set"; return 1; }
+      RC_ARGS=""
+      [ -n "${RCLONE_CONFIG:-}" ] && [ -f "$RCLONE_CONFIG" ] && RC_ARGS="--config $RCLONE_CONFIG"
+      # shellcheck disable=SC2086
+      rclone copyto $RC_ARGS "$RCLONE_REMOTE" "$TMP_ENC" || { log "WARN: rclone download ciphertext failed"; return 1; }
+      # shellcheck disable=SC2086
+      rclone copyto $RC_ARGS "${RCLONE_REMOTE}.sha256" "$TMP_SUM" || { log "WARN: rclone download sha256 failed"; return 1; }
+      EXPECTED_SHA="$(awk '{print tolower($1)}' "$TMP_SUM" | head -n 1)"
+      ;;
+    s3)
+      command -v curl >/dev/null 2>&1 || { log "WARN: curl not found for s3 download"; return 1; }
+      [ -n "${S3_ENDPOINT:-}" ] || { log "WARN: S3_ENDPOINT is not set"; return 1; }
+      [ -n "${S3_REGION:-}" ] || { log "WARN: S3_REGION is not set"; return 1; }
+      [ -n "${S3_ACCESS_KEY_ID:-}" ] || { log "WARN: S3_ACCESS_KEY_ID is not set"; return 1; }
+      [ -n "${S3_SECRET_ACCESS_KEY:-}" ] || { log "WARN: S3_SECRET_ACCESS_KEY is not set"; return 1; }
+      S3_OBJ_KEY="${S3_KEY:-$WORKER_KEY}"
+      S3_BASE="${S3_ENDPOINT%/}/${S3_OBJ_KEY}"
+      curl -fsS \
+        --aws-sigv4 "aws:amz:${S3_REGION}:s3" \
+        --user "${S3_ACCESS_KEY_ID}:${S3_SECRET_ACCESS_KEY}" \
+        -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
+        -o "$TMP_ENC" \
+        "$S3_BASE" || { log "WARN: S3 GET ciphertext failed"; return 1; }
+      curl -fsS \
+        --aws-sigv4 "aws:amz:${S3_REGION}:s3" \
+        --user "${S3_ACCESS_KEY_ID}:${S3_SECRET_ACCESS_KEY}" \
+        -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
+        -o "$TMP_SUM" \
+        "${S3_BASE}.sha256" || { log "WARN: S3 GET sha256 failed"; return 1; }
+      EXPECTED_SHA="$(awk '{print tolower($1)}' "$TMP_SUM" | head -n 1)"
+      ;;
+    *)
+      log "WARN: Unsupported transport: $mode (expected worker, rclone, or s3)"
+      return 1
+      ;;
+  esac
 
-[ -s "$TMP_ENC" ] || die "downloaded ciphertext is empty"
-ACTUAL_SHA="$(sha256sum "$TMP_ENC" | awk '{print tolower($1)}')"
-[ -n "$EXPECTED_SHA" ] || die "missing expected SHA-256 digest from remote"
-[ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] || die "SHA-256 mismatch (expected $EXPECTED_SHA, got $ACTUAL_SHA)"
+  [ -s "$TMP_ENC" ] || { log "WARN: downloaded ciphertext is empty ($mode)"; return 1; }
+  ACTUAL_SHA="$(sha256sum "$TMP_ENC" | awk '{print tolower($1)}')"
+  [ -n "$EXPECTED_SHA" ] || { log "WARN: missing expected SHA-256 digest from $mode"; return 1; }
+  [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] || { log "WARN: SHA-256 mismatch from $mode (expected $EXPECTED_SHA, got $ACTUAL_SHA)"; return 1; }
+  log "Downloaded and verified via $mode (cipher_sha256=${ACTUAL_SHA%"${ACTUAL_SHA#????????}"}..)"
+  return 0
+}
+
+if ! download_and_verify "$TRANSPORT"; then
+  if [ -n "$BACKUP_TRANSPORT" ] && [ "$BACKUP_TRANSPORT" != "$TRANSPORT" ]; then
+    log "WARN: primary transport '$TRANSPORT' failed, falling back to '$BACKUP_TRANSPORT'"
+    download_and_verify "$BACKUP_TRANSPORT" || die "Both primary ($TRANSPORT) and backup ($BACKUP_TRANSPORT) transports failed"
+  else
+    die "Primary transport ($TRANSPORT) failed"
+  fi
+fi
 
 if [ "$SYNC_SECURITY_PATCH" -eq 1 ] && [ -f "$STATE_DIR/ensure-trickystore.sh" ]; then
   ZIP_ARGS=""

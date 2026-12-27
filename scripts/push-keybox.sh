@@ -28,6 +28,7 @@ done
 . "$CONFIG"
 
 : "${TRANSPORT:=worker}"
+: "${BACKUP_TRANSPORT:=}"
 : "${KEYBOX_PATH:=/data/adb/tricky_store/keybox.xml}"
 : "${STATE_DIR:=/data/adb/sync-keybox}"
 : "${DUCKD_BIN:=/data/adb/modules/duck-toolbox/bin/duckd}"
@@ -41,6 +42,10 @@ done
 
 [ -d "$EXTRA_BIN_DIR" ] && PATH="$EXTRA_BIN_DIR:$PATH"
 export PATH
+if [ -z "${SSL_CERT_FILE:-}" ] && [ -f "$STATE_DIR/cacert.pem" ]; then
+  SSL_CERT_FILE="$STATE_DIR/cacert.pem"
+  export SSL_CERT_FILE
+fi
 
 log() { echo "[push-keybox] $(date '+%Y-%m-%d %H:%M:%S') $*"; }
 die() { log "ERROR: $*" >&2; exit 1; }
@@ -95,35 +100,75 @@ if [ "$DRY_RUN" -eq 1 ]; then
   exit 0
 fi
 
-case "$TRANSPORT" in
-  worker)
-    command -v curl >/dev/null 2>&1 || die "curl not found"
-    [ -n "${WORKER_URL:-}" ] || die "WORKER_URL is not set"
-    [ -n "${PUSH_TOKEN:-}" ] || die "PUSH_TOKEN is not set"
-    TARGET="${WORKER_URL%/}/${WORKER_KEY}"
-    curl -fsS -X PUT \
-      -H "Authorization: Bearer ${PUSH_TOKEN}" \
-      -H "X-Content-SHA256: ${ENC_SHA}" \
-      -H "Content-Type: application/octet-stream" \
-      --data-binary "@${TMP_ENC}" \
-      "$TARGET" >/dev/null || die "Worker PUT failed"
-    log "Uploaded via Worker (cipher_sha256=${ENC_SHA%"${ENC_SHA#????????}"}..., plain_sha256=${PLAIN_SHA%"${PLAIN_SHA#????????}"}..)"
-    ;;
-  rclone)
-    command -v rclone >/dev/null 2>&1 || die "rclone not found"
-    [ -n "${RCLONE_REMOTE:-}" ] || die "RCLONE_REMOTE is not set"
-    RC_ARGS=""
-    [ -n "${RCLONE_CONFIG:-}" ] && [ -f "$RCLONE_CONFIG" ] && RC_ARGS="--config $RCLONE_CONFIG"
-    # shellcheck disable=SC2086
-    rclone copyto $RC_ARGS "$TMP_ENC" "$RCLONE_REMOTE" || die "rclone upload ciphertext failed"
-    # shellcheck disable=SC2086
-    rclone copyto $RC_ARGS "$TMP_SUM" "${RCLONE_REMOTE}.sha256" || die "rclone upload sha256 failed"
-    log "Uploaded via rclone (cipher_sha256=${ENC_SHA%"${ENC_SHA#????????}"}..)"
-    ;;
-  *)
-    die "Unsupported TRANSPORT: $TRANSPORT (expected worker or rclone)"
-    ;;
-esac
+upload_via() {
+  mode="$1"
+  case "$mode" in
+    worker)
+      command -v curl >/dev/null 2>&1 || { log "WARN: curl not found for worker upload"; return 1; }
+      [ -n "${WORKER_URL:-}" ] || { log "WARN: WORKER_URL is not set"; return 1; }
+      [ -n "${PUSH_TOKEN:-}" ] || { log "WARN: PUSH_TOKEN is not set"; return 1; }
+      TARGET="${WORKER_URL%/}/${WORKER_KEY}"
+      curl -fsS -X PUT \
+        -H "Authorization: Bearer ${PUSH_TOKEN}" \
+        -H "X-Content-SHA256: ${ENC_SHA}" \
+        -H "Content-Type: application/octet-stream" \
+        --data-binary "@${TMP_ENC}" \
+        "$TARGET" >/dev/null || { log "WARN: Worker PUT failed"; return 1; }
+      log "Uploaded via Worker (cipher_sha256=${ENC_SHA%"${ENC_SHA#????????}"}..., plain_sha256=${PLAIN_SHA%"${PLAIN_SHA#????????}"}..)"
+      ;;
+    rclone)
+      command -v rclone >/dev/null 2>&1 || { log "WARN: rclone not found for rclone upload"; return 1; }
+      [ -n "${RCLONE_REMOTE:-}" ] || { log "WARN: RCLONE_REMOTE is not set"; return 1; }
+      RC_ARGS="--no-check-dest"
+      [ -n "${RCLONE_CONFIG:-}" ] && [ -f "$RCLONE_CONFIG" ] && RC_ARGS="--config $RCLONE_CONFIG --no-check-dest"
+      # shellcheck disable=SC2086
+      rclone copyto $RC_ARGS "$TMP_ENC" "$RCLONE_REMOTE" || { log "WARN: rclone upload ciphertext failed"; return 1; }
+      # shellcheck disable=SC2086
+      rclone copyto $RC_ARGS "$TMP_SUM" "${RCLONE_REMOTE}.sha256" || { log "WARN: rclone upload sha256 failed"; return 1; }
+      log "Uploaded via rclone (cipher_sha256=${ENC_SHA%"${ENC_SHA#????????}"}..)"
+      ;;
+    s3)
+      command -v curl >/dev/null 2>&1 || { log "WARN: curl not found for s3 upload"; return 1; }
+      [ -n "${S3_ENDPOINT:-}" ] || { log "WARN: S3_ENDPOINT is not set"; return 1; }
+      [ -n "${S3_REGION:-}" ] || { log "WARN: S3_REGION is not set"; return 1; }
+      [ -n "${S3_ACCESS_KEY_ID:-}" ] || { log "WARN: S3_ACCESS_KEY_ID is not set"; return 1; }
+      [ -n "${S3_SECRET_ACCESS_KEY:-}" ] || { log "WARN: S3_SECRET_ACCESS_KEY is not set"; return 1; }
+      S3_OBJ_KEY="${S3_KEY:-$WORKER_KEY}"
+      S3_BASE="${S3_ENDPOINT%/}/${S3_OBJ_KEY}"
+      SUM_SHA="$(sha256sum "$TMP_SUM" | awk '{print tolower($1)}')"
+      curl -fsS -X PUT \
+        --aws-sigv4 "aws:amz:${S3_REGION}:s3" \
+        --user "${S3_ACCESS_KEY_ID}:${S3_SECRET_ACCESS_KEY}" \
+        -H "x-amz-content-sha256: ${ENC_SHA}" \
+        -H "Content-Type: application/octet-stream" \
+        --data-binary "@${TMP_ENC}" \
+        "$S3_BASE" >/dev/null || { log "WARN: S3 PUT ciphertext failed"; return 1; }
+      curl -fsS -X PUT \
+        --aws-sigv4 "aws:amz:${S3_REGION}:s3" \
+        --user "${S3_ACCESS_KEY_ID}:${S3_SECRET_ACCESS_KEY}" \
+        -H "x-amz-content-sha256: ${SUM_SHA}" \
+        -H "Content-Type: text/plain" \
+        --data-binary "@${TMP_SUM}" \
+        "${S3_BASE}.sha256" >/dev/null || { log "WARN: S3 PUT sha256 failed"; return 1; }
+      log "Uploaded via S3 (cipher_sha256=${ENC_SHA%"${ENC_SHA#????????}"}..)"
+      ;;
+    *)
+      log "WARN: Unsupported transport: $mode (expected worker, rclone, or s3)"
+      return 1
+      ;;
+  esac
+}
+
+SUCCESS_COUNT=0
+if upload_via "$TRANSPORT"; then
+  SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
+fi
+if [ -n "$BACKUP_TRANSPORT" ] && [ "$BACKUP_TRANSPORT" != "$TRANSPORT" ]; then
+  if upload_via "$BACKUP_TRANSPORT"; then
+    SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
+  fi
+fi
+[ "$SUCCESS_COUNT" -gt 0 ] || die "All configured transports failed"
 
 printf '%s\n' "$PLAIN_SHA" > "$LAST_SHA_FILE"
 chmod 600 "$LAST_SHA_FILE"
