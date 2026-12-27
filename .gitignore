@@ -10,3 +10,5 @@ keybox-identity.txt
 __pycache__/
 node_modules/
 .wrangler/
+.local-test-store/
+.local-secrets/
