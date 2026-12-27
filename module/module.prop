@@ -1,0 +1,6 @@
+id=kbx-bridge
+name=KBX Bridge
+version=v0.1.0
+versionCode=1
+author=skoqaq
+description=Encrypted blob relay and scheduled sync daemon
