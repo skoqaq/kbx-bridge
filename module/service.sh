@@ -29,7 +29,7 @@ if [ ! -s "$CRON_DIR/root" ] && [ -f "$INSTALL_CRON" ] && [ -f "$ENV_FILE" ]; th
   PRODUCER_MODEL="$(sed -n 's/^PRODUCER_MODEL=//p' "$ENV_FILE" | head -n 1 | tr -d '\r"'\''')"
   ACTUAL_MODEL="$(getprop ro.product.model 2>/dev/null | tr -d '\r')"
   if [ -n "$PRODUCER_MODEL" ] && [ "$ACTUAL_MODEL" = "$PRODUCER_MODEL" ]; then
-    sh "$INSTALL_CRON" --role both >/dev/null 2>&1 || true
+    sh "$INSTALL_CRON" --role both --provision >/dev/null 2>&1 || true
   else
     sh "$INSTALL_CRON" --role pull >/dev/null 2>&1 || true
   fi
